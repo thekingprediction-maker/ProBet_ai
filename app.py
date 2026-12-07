@@ -326,8 +326,27 @@ const LEAGUE_DATA = {
     7286: { name: "SERIE A", file: "DATABASE_AVANZATO_SERIEA_2025.csv", oldId: 135, apiId: 7286, homeAdv: 1.08 },
     7293: { name: "PREMIER LEAGUE", file: "DATABASE_AVANZATO_PREMIER_2025.csv", oldId: 39, apiId: 7293, homeAdv: 1.05 },
     7338: { name: "BUNDESLIGA", file: "DATABASE_AVANZATO_BUNDES_2025.csv", oldId: 78, apiId: 7338, homeAdv: 1.12 },
-    7351: { name: "LA LIGA", file: "DATABASE_AVANZATO_LALIGA_2025.csv", oldId: 140, apiId: 7351, homeAdv: 1.06 }
+    7351: { name: "LA LIGA", file: "DATABASE_AVANZATO_LALIGA_2025.csv", oldId: 140, apiId: 7351, homeAdv: 1.06 },
+    // COPPE EUROPEE: nessun CSV (niente xG ne' manuali), nessun arbitro/falli. Gli ID sono quelli
+    // della tua API: v3 (oldId) 2 e 3, v2 (apiId) 8331 e 8333. Le partite delle squadre si
+    // leggono in TUTTE le competizioni (campionato + coppa), perche' in coppa ne hanno poche.
+    8331: { name: "CHAMPIONS LEAGUE", file: null, cup: true, oldId: 2, apiId: 8331, homeAdv: 1.07 },
+    8333: { name: "EUROPA LEAGUE", file: null, cup: true, oldId: 3, apiId: 8333, homeAdv: 1.07 }
 };
+
+// Nelle coppe le squadre arrivano da campionati di forza diversa: i loro numeri recenti (spesso
+// contro avversarie deboli) sono gonfiati o sgonfiati. Finche' non e' validato col backtest,
+// le stime si avvicinano per meta' alla media di coppa (prudenza, non un valore tarato sui dati).
+const CUP_SHRINK = 0.5;
+function cupAdjust(val, prior) { return isCupLeague() ? (1 - CUP_SHRINK) * val + CUP_SHRINK * prior : val; }
+
+function isCupLeague() { return !!(LEAGUE_DATA[currentLeague] && LEAGUE_DATA[currentLeague].cup); }
+
+// Parametri per scaricare le ultime partite di una squadra. Sempre filtrate per la lega
+// scelta: nelle coppe significa SOLO le partite di quella coppa (niente campionato nazionale).
+function teamFixturesParams(teamId, season, apiId, last) {
+    return { team: teamId, season: season, last: last, league: apiId };
+}
 
 // Baseline di lega, usate SOLO come ancora per lo shrinkage bayesiano e come fallback
 // quando non ci sono abbastanza dati reali (mai come sostituto silenzioso dei dati veri).
@@ -353,10 +372,13 @@ const PREVIOUS_SEASON = SEASON - 1;
 const CURRENT_SEASON_MIN_GAMES = 10;
 
 const LEAGUE_PRIORS = {
-    7286: { shots: 12.2, sot: 4.2, corners: 5.0, cards: 2.2, fouls: 12.0 },
+    7286: { shots: 12.2, sot: 4.2, corners: 5.0, cards: 2.2, fouls: 11.0 },
     7293: { shots: 11.2, sot: 4.0, corners: 4.8, cards: 1.6, fouls: 10.0 },
     7338: { shots: 12.6, sot: 4.4, corners: 5.2, cards: 1.8, fouls: 11.5 },
-    7351: { shots: 11.6, sot: 4.0, corners: 4.9, cards: 2.4, fouls: 11.0 }
+    7351: { shots: 11.6, sot: 4.0, corners: 4.9, cards: 2.4, fouls: 11.0 },
+    // Coppe: valori di partenza APPROSSIMATI, usati solo come ancora/fallback quando mancano dati reali
+    8331: { shots: 12.0, sot: 4.2, corners: 5.0, cards: 1.9, fouls: 11.5 },
+    8333: { shots: 11.8, sot: 4.1, corners: 4.9, cards: 2.0, fouls: 11.5 }
 };
 
 function setStatus(msg, type) {
@@ -404,6 +426,7 @@ function switchLeague(id) {
 
 function loadData() {
     const leagueInfo = LEAGUE_DATA[currentLeague];
+    if (leagueInfo.cup) { dbXG = []; loadTeams(); return; }
      Papa.parse(BASE_CSV_URL + leagueInfo.file, { 
         download: true, header: true, skipEmptyLines: true, 
         complete: (r) => { dbXG = r.data; loadTeams(); },
@@ -461,6 +484,42 @@ async function loadTeams() {
     try {
         const leagueInfo = LEAGUE_DATA[currentLeague];
         let apiId = leagueInfo.apiId;
+
+        if (leagueInfo.cup) {
+            // Squadre della fase a campionato (36), dalla classifica; ripiego sull'elenco squadre.
+            let list = [];
+            for (const id of [leagueInfo.oldId, leagueInfo.apiId]) {
+                try {
+                    const r = await fetch(apiUrl('standings', { league: id, season: SEASON }));
+                    const d = await r.json();
+                    const tables = (d.response && d.response[0] && d.response[0].league && d.response[0].league.standings) || [];
+                    tables.forEach(tb => tb.forEach(row => list.push({ id: row.team.id, name: row.team.name })));
+                } catch (e) {}
+                if (list.length) break;
+            }
+            if (!list.length) {
+                for (const id of [leagueInfo.oldId, leagueInfo.apiId]) {
+                    try {
+                        const r = await fetch(apiUrl('teams', { league: id, season: SEASON }));
+                        const d = await r.json();
+                        (d.response || []).forEach(t => list.push({ id: t.team.id, name: t.team.name }));
+                    } catch (e) {}
+                    if (list.length) break;
+                }
+            }
+            if (!list.length) throw new Error("Nessuna squadra trovata");
+            const seen = new Set();
+            list = list.filter(t => !seen.has(t.id) && seen.add(t.id));
+            h.innerHTML = ""; a.innerHTML = "";
+            h.add(new Option("-- Seleziona Casa --", ""));
+            a.add(new Option("-- Seleziona Ospite --", ""));
+            list.sort((x, y) => x.name.localeCompare(y.name)).forEach(t => {
+                h.add(new Option(t.name, t.id));
+                a.add(new Option(t.name, t.id));
+            });
+            setStatus("", "");
+            return;
+        }
 
         let res = await fetch(apiUrl('teams', { league: apiId, season: SEASON }));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -838,7 +897,7 @@ async function getTeamForm(teamId, apiId) {
     const empty = { results: [], shots: [], sot: [], corners: [], cards: [], fouls: [],
                      concededShots: [], concededSot: [], concededCorners: [], formFactor: 1.0 };
     try {
-        const res = await fetch(apiUrl('fixtures', { team: teamId, season: SEASON, league: apiId, last: 5 }));
+        const res = await fetch(apiUrl('fixtures', teamFixturesParams(teamId, SEASON, apiId, 5)));
         const data = await res.json();
         if (!data.response || data.response.length === 0) return empty;
 
@@ -899,7 +958,7 @@ async function getVenueAverages(teamId, apiId, venue) {
     const empty = { shots: [], sot: [], corners: [], cards: [], fouls: [],
                      concededShots: [], concededSot: [], concededCorners: [], n: 0 };
     try {
-        const res = await fetch(apiUrl('fixtures', { team: teamId, season: SEASON, league: apiId, last: 10 }));
+        const res = await fetch(apiUrl('fixtures', teamFixturesParams(teamId, SEASON, apiId, 10)));
         const data = await res.json();
         if (!data.response) return empty;
 
@@ -948,7 +1007,7 @@ async function getPreviousSeasonSnapshot(teamId, apiId) {
     const empty = { shots: [], sot: [], corners: [], cards: [], fouls: [],
                      concededShots: [], concededSot: [], concededCorners: [], n: 0 };
     try {
-        const res = await fetch(apiUrl('fixtures', { team: teamId, season: PREVIOUS_SEASON, league: apiId, last: 6 }));
+        const res = await fetch(apiUrl('fixtures', teamFixturesParams(teamId, PREVIOUS_SEASON, apiId, 6)));
         const data = await res.json();
         if (!data.response || data.response.length === 0) return empty;
 
@@ -1143,9 +1202,11 @@ async function runDeepAnalysis() {
         // sprecare 2 chiamate API garantite ad ogni singola analisi.
         let apiId = leagueInfo.oldId;
 
-        let statsH, statsA;
+        let statsH = { response: null }, statsA = { response: null };
 
-        try {
+        // Nelle coppe teams/statistics conterebbe solo le 4-8 partite europee: si salta
+        // (e si considerano le squadre "a regime", cosi' la stagione precedente non entra).
+        if (!isCupLeague()) try {
             const statsRes = await Promise.all([
                 fetch(apiUrl('teams/statistics', { league: apiId, season: SEASON, team: idH })).then(async r => {
                     if (!r.ok) { const t = await r.text(); console.error("ERRORE teams/statistics idH, status", r.status, ":", t); return { response: null }; }
@@ -1300,6 +1361,8 @@ async function runDeepAnalysis() {
             cH = cH * (1 - h2hData.weight) + h2hData.avgShotsH * h2hData.weight;
             cA = cA * (1 - h2hData.weight) + h2hData.avgShotsA * h2hData.weight;
         }
+        cH = cupAdjust(cH, priors.shots * leagueInfo.homeAdv);
+        cA = cupAdjust(cA, priors.shots / leagueInfo.homeAdv);
         cH = clip(cH, 3, 22);
         cA = clip(cA, 3, 22);
 
@@ -1357,6 +1420,8 @@ async function runDeepAnalysis() {
             s_cH = s_cH * (1 - h2hData.weight) + h2hData.avgSotH * h2hData.weight;
             s_cA = s_cA * (1 - h2hData.weight) + h2hData.avgSotA * h2hData.weight;
         }
+        s_cH = cupAdjust(s_cH, priors.sot * leagueInfo.homeAdv);
+        s_cA = cupAdjust(s_cA, priors.sot / leagueInfo.homeAdv);
         s_cH = clip(s_cH, 1, 10);
         s_cA = clip(s_cA, 1, 10);
         // Vincolo logico: i tiri in porta non possono superare i tiri totali della stessa squadra
@@ -1407,6 +1472,8 @@ async function runDeepAnalysis() {
             pCornH = pCornH * (1 - h2hData.weight * 0.8) + (h2hData.avgCorners / 2) * (h2hData.weight * 0.8);
             pCornA = pCornA * (1 - h2hData.weight * 0.8) + (h2hData.avgCorners / 2) * (h2hData.weight * 0.8);
         }
+        pCornH = cupAdjust(pCornH, priors.corners * leagueInfo.homeAdv);
+        pCornA = cupAdjust(pCornA, priors.corners / leagueInfo.homeAdv);
         pCornH = clip(pCornH, 1, 9);
         pCornA = clip(pCornA, 1, 9);
 
@@ -1463,6 +1530,8 @@ async function runDeepAnalysis() {
             pCardsH = pCardsH * (1 - h2hData.weight * 0.6) + (h2hData.avgCards / 2) * (h2hData.weight * 0.6);
             pCardsA = pCardsA * (1 - h2hData.weight * 0.6) + (h2hData.avgCards / 2) * (h2hData.weight * 0.6);
         }
+        pCardsH = cupAdjust(pCardsH, priors.cards);
+        pCardsA = cupAdjust(pCardsA, priors.cards);
         pCardsH = clip(pCardsH, 0.3, 5);
         pCardsA = clip(pCardsA, 0.3, 5);
 
@@ -1509,8 +1578,8 @@ async function runDeepAnalysis() {
             const refHomeMultiplier = refHomeAverage / 11.5;
             const refAwayMultiplier = refAwayAverage / 12.5;
 
-            pFoulsH = baseFoulsH * refHomeMultiplier * (2.05 - formH.formFactor);
-            pFoulsA = baseFoulsA * refAwayMultiplier * (2.05 - formA.formFactor);
+            pFoulsH = baseFoulsH * refHomeMultiplier * (2.0 - formH.formFactor);
+            pFoulsA = baseFoulsA * refAwayMultiplier * (2.0 - formA.formFactor);
 
             if (h2hData) {
                 pFoulsH = pFoulsH * (1 - h2hData.weight * 0.5) + (h2hData.avgFouls / 2) * (h2hData.weight * 0.5);
